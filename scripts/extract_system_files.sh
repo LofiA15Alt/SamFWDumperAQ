@@ -206,12 +206,13 @@ else
 fi
 
 if [ "$WANT_FRAMEWORK_RRO" = "true" ]; then
-  echo ""; echo "[6/8] Extracting framework RRO APK..."
+  echo ""; echo "[6/8] Extracting framework-res + SystemUI RRO APKs..."
   if [ -z "$PRODUCT_IMG" ] || [ ! -f "$PRODUCT_IMG" ]; then
     echo "  ⚠️ product.img not found"
   else
     mkdir -p product_extracted
     RRO_FOUND=false
+    SYSTEMUI_FOUND=false
 
     PROD_FS_TYPE=$(blkid -o value -s TYPE "$PRODUCT_IMG" 2>/dev/null || file "$PRODUCT_IMG" | grep -o 'f2fs\|erofs\|ext[234]')
 
@@ -222,6 +223,7 @@ if [ "$WANT_FRAMEWORK_RRO" = "true" ]; then
       mkdir -p "$PROD_MNT"
       if sudo mount -t f2fs -o ro,loop "$PRODUCT_IMG" "$PROD_MNT" 2>/dev/null; then
         echo "  ✅ Mounted product f2fs"
+
         APK_SRC=$(sudo find "$PROD_MNT" -name "framework-res__*__auto_generated_rro_product.apk" 2>/dev/null | head -n 1)
         if [ -n "$APK_SRC" ]; then
           sudo cp "$APK_SRC" "output/$(basename "$APK_SRC")"
@@ -229,6 +231,15 @@ if [ "$WANT_FRAMEWORK_RRO" = "true" ]; then
           echo "    ✓ $(basename "$APK_SRC")"
           RRO_FOUND=true
         fi
+
+        APK_SRC=$(sudo find "$PROD_MNT" -name "SystemUI__*__auto_generated_rro_product.apk" 2>/dev/null | head -n 1)
+        if [ -n "$APK_SRC" ]; then
+          sudo cp "$APK_SRC" "output/$(basename "$APK_SRC")"
+          sudo chown $(id -u):$(id -g) "output/$(basename "$APK_SRC")"
+          echo "    ✓ $(basename "$APK_SRC")"
+          SYSTEMUI_FOUND=true
+        fi
+
         sudo umount "$PROD_MNT"
         rm -rf "$PROD_MNT"
       else
@@ -253,16 +264,36 @@ if [ "$WANT_FRAMEWORK_RRO" = "true" ]; then
         "product_extracted/product/overlay" \
         "product_extracted/overlay" \
         "product_extracted/system/product/overlay"; do
-        APK_SRC=$(find "$BASE" -name "framework-res__*__auto_generated_rro_product.apk" 2>/dev/null | head -n 1)
-        if [ -n "$APK_SRC" ]; then
-          cp "$APK_SRC" "output/$(basename "$APK_SRC")"
-          echo "    ✓ $(basename "$APK_SRC")"
-          RRO_FOUND=true
+
+        [ -d "$BASE" ] || continue
+
+        if [ "$RRO_FOUND" = false ]; then
+          APK_SRC=$(find "$BASE" -name "framework-res__*__auto_generated_rro_product.apk" 2>/dev/null | head -n 1)
+          if [ -n "$APK_SRC" ]; then
+            cp "$APK_SRC" "output/$(basename "$APK_SRC")"
+            echo "    ✓ $(basename "$APK_SRC")"
+            RRO_FOUND=true
+          fi
+        fi
+
+        if [ "$SYSTEMUI_FOUND" = false ]; then
+          APK_SRC=$(find "$BASE" -name "SystemUI__*__auto_generated_rro_product.apk" 2>/dev/null | head -n 1)
+          if [ -n "$APK_SRC" ]; then
+            cp "$APK_SRC" "output/$(basename "$APK_SRC")"
+            echo "    ✓ $(basename "$APK_SRC")"
+            SYSTEMUI_FOUND=true
+          fi
+        fi
+
+        # stop once both are found
+        if [ "$RRO_FOUND" = true ] && [ "$SYSTEMUI_FOUND" = true ]; then
           break
         fi
       done
     fi
-    $RRO_FOUND || echo "  ⚠️ framework-res RRO APK not found"
+
+    [ "$RRO_FOUND" = true ] || echo "  ⚠️ framework-res RRO APK not found"
+    [ "$SYSTEMUI_FOUND" = true ] || echo "  ⚠️ SystemUI RRO APK not found"
     rm -rf product_extracted
   fi
 else
