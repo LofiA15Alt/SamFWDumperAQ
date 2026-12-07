@@ -42,7 +42,7 @@ on:
 
 jobs:
   extract:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
@@ -60,8 +60,15 @@ jobs:
             curl \
             android-sdk-libsparse-utils \
             e2fsprogs \
-            f2fs-tools \
-            linux-modules-extra-$(uname -r)
+            f2fs-tools
+
+          echo "Kernel: $(uname -r)"
+          if ! sudo modprobe f2fs 2>/dev/null; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)" \
+              || echo "::warning::linux-modules-extra not available for $(uname -r)"
+            sudo modprobe f2fs \
+              || echo "::warning::f2fs module unavailable, f2fs images will fail to mount"
+          fi
 
       - name: Make tools executable
         run: chmod +x tools/android-tools/* tools/erofs-utils/* upload_gofile.sh scripts/extract_targeted.sh
