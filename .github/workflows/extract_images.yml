@@ -159,10 +159,6 @@ jobs:
               echo "❌ IMEI/serial is required for samloader (input or SAMLOADER_IMEI secret)"; exit 1
             fi
             [ -n "$FW_IMEI" ] && echo "::add-mask::$FW_IMEI"
-            if [[ "$SOURCE" == samloader-bin* ]] && [ ! -f tools/samloader/samloader ]; then
-              echo "❌ tools/samloader/samloader not found - copy bin/samloader/samloader from your porting repo into this repo"
-              exit 1
-            fi
             [[ "$FW_MODEL" =~ ^[A-Za-z0-9-]+$ ]] || { echo "❌ Invalid model"; exit 1; }
             [[ "$FW_CSC" =~ ^[A-Za-z0-9]{3,4}$ ]] || { echo "❌ Invalid CSC"; exit 1; }
           else
@@ -194,6 +190,58 @@ jobs:
           node --version
           sudo npm i -g samfirm
           samfirm --help || true
+
+      # Downloads the no-IMEI samloader binary. A copy committed at
+      # tools/samloader/samloader takes priority; otherwise it is fetched from
+      # the repo variable SAMLOADER_BIN_URL (raw binary, .zip or .tar.gz).
+      - name: Fetch samloader binary
+        if: ${{ startsWith(github.event.inputs.firmware_source, 'samloader-bin') }}
+        env:
+          BIN_URL: ${{ vars.SAMLOADER_BIN_URL }}
+          BIN_SHA256: ${{ vars.SAMLOADER_BIN_SHA256 }}
+          BIN_TOKEN: ${{ secrets.SAMLOADER_BIN_TOKEN }}
+        run: |
+          mkdir -p tools/samloader
+          if [ -f tools/samloader/samloader ]; then
+            echo "✅ Using samloader binary committed in this repo"
+          else
+            if [ -z "$BIN_URL" ]; then
+              echo "❌ No samloader binary available."
+              echo "   Set the repository variable SAMLOADER_BIN_URL (Settings > Secrets and variables > Actions > Variables)"
+              echo "   or commit the binary to tools/samloader/samloader"
+              exit 1
+            fi
+
+            AUTH=()
+            [ -n "$BIN_TOKEN" ] && AUTH=(-H "Authorization: Bearer $BIN_TOKEN")
+
+            echo "Downloading samloader binary..."
+            curl -fL --retry 3 --retry-delay 5 "${AUTH[@]}" -o /tmp/samloader.dl "$BIN_URL" \
+              || { echo "❌ Could not download $BIN_URL"; exit 1; }
+
+            if [ -n "$BIN_SHA256" ]; then
+              echo "$BIN_SHA256  /tmp/samloader.dl" | sha256sum -c - \
+                || { echo "❌ SHA256 mismatch - refusing to run this binary"; exit 1; }
+            fi
+
+            case "$BIN_URL" in
+              *.zip)
+                mkdir -p /tmp/slx && unzip -o /tmp/samloader.dl -d /tmp/slx >/dev/null
+                cp "$(find /tmp/slx -type f -name samloader | head -1)" tools/samloader/samloader ;;
+              *.tar.gz|*.tgz)
+                mkdir -p /tmp/slx && tar -xzf /tmp/samloader.dl -C /tmp/slx
+                cp "$(find /tmp/slx -type f -name samloader | head -1)" tools/samloader/samloader ;;
+              *)
+                mv /tmp/samloader.dl tools/samloader/samloader ;;
+            esac
+          fi
+
+          [ -f tools/samloader/samloader ] || { echo "❌ samloader binary missing after download"; exit 1; }
+          chmod +x tools/samloader/samloader
+          echo "samloader binary:"
+          ls -l tools/samloader/samloader
+          sha256sum tools/samloader/samloader
+          file tools/samloader/samloader || true
 
       # lpunpack is NOT part of android-sdk-libsparse-utils.
       # Place a prebuilt binary at tools/android-tools/lpunpack
