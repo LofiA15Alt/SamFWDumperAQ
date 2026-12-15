@@ -18,9 +18,30 @@ echo "════════════════════════�
 URL="$1"
 COMPRESSION_LEVEL="${2:-6}"
 SELECTED_PARTITIONS="$3"
-UNPACK_SUPER="${UNPACK_SUPER:-false}"   # set by the workflow
 
-[ -z "$URL" ] && { echo "❌ No URL"; exit 1; }
+# Set by the workflow
+UNPACK_SUPER="${UNPACK_SUPER:-false}"
+FW_SOURCE="${FW_SOURCE:-samfw link}"     # 'samfw link' or 'samloader'
+FW_MODEL="${FW_MODEL:-}"
+FW_CSC="${FW_CSC:-}"
+FW_IMEI="${FW_IMEI:-}"
+
+case "$FW_SOURCE" in
+  samloader)
+    [ -z "$FW_MODEL" ] && { echo "❌ No model"; exit 1; }
+    [ -z "$FW_CSC" ]   && { echo "❌ No CSC"; exit 1; }
+    [ -z "$FW_IMEI" ]  && { echo "❌ No IMEI/serial"; exit 1; }
+    echo "::add-mask::$FW_IMEI"
+    ;;
+  samfirm*)
+    [ -z "$FW_MODEL" ] && { echo "❌ No model"; exit 1; }
+    [ -z "$FW_CSC" ]   && { echo "❌ No CSC"; exit 1; }
+    ;;
+  *)
+    [ -z "$URL" ] && { echo "❌ No URL"; exit 1; }
+    ;;
+esac
+
 if [ -z "$SELECTED_PARTITIONS" ] && [ "$UNPACK_SUPER" != "true" ]; then
   echo "❌ No partitions selected"; exit 1
 fi
@@ -33,6 +54,8 @@ case "$COMPRESSION_LEVEL" in
   *) XZ_FLAGS="-6" ;;
 esac
 
+echo "Source: $FW_SOURCE"
+[ -n "$FW_MODEL" ] && echo "Device: $FW_MODEL / $FW_CSC"
 echo "Compression level: $COMPRESSION_LEVEL"
 echo "Partitions to extract: ${SELECTED_PARTITIONS:-<none>}"
 echo "Unpack super: $UNPACK_SUPER"
@@ -99,50 +122,127 @@ if $WANT_SUPER_RAW || [ -n "$LOGICAL_SELECTED" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# [1/5] Download (with retries, since SamFW can answer 429 Too Many Requests)
+# [1/5] Download
 # ---------------------------------------------------------------------------
 echo ""; echo "[1/5] Downloading..."
-MAX_ATTEMPTS=6
-UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-DL_OK=false
-for ATTEMPT in $(seq 1 $MAX_ATTEMPTS); do
-  echo "  Attempt $ATTEMPT/$MAX_ATTEMPTS..."
-  rm -f ./*.zip
-  if wget --no-check-certificate --content-disposition \
-          --user-agent="$UA" \
-          --tries=3 --waitretry=20 --retry-on-http-error=429,503 \
-          -nv "$URL" 2>&1 | tail -3 && ls ./*.zip >/dev/null 2>&1; then
-    DL_OK=true
-    break
-  fi
-  if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
-    WAIT=$((ATTEMPT * 45))
-    echo "  ⚠️ Download failed, retrying in ${WAIT}s..."
-    sleep "$WAIT"
-  fi
-done
-$DL_OK || { echo "❌ Download failed after $MAX_ATTEMPTS attempts"; exit 1; }
 
-ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -1)
-[ ! -f "$ZIP_FILE" ] && { echo "❌ Download failed"; exit 1; }
-FILESIZE=$(stat -c%s "$ZIP_FILE")
-[ "$FILESIZE" -eq 0 ] && { echo "❌ Empty file"; exit 1; }
-echo "✅ Downloaded: $(numfmt --to=iec $FILESIZE)"
+SKIP_ZIP=false
+if [[ "$FW_SOURCE" == samfirm* ]]; then
+  # ----- samfirm.js: needs only model + CSC; downloads, decrypts and extracts -----
+  SKIP_ZIP=true
+  mkdir -p samfirm_dl
+  DL_OK=false
+  for ATTEMPT in 1 2 3; do
+    echo "  Attempt $ATTEMPT/3..."
+    if (cd samfirm_dl && samfirm -m "$FW_MODEL" -r "$FW_CSC"); then
+      DL_OK=true; break
+    fi
+    sleep $((ATTEMPT * 30))
+  done
+  $DL_OK || { echo "❌ samfirm failed (Samsung may now require an IMEI for downloads - try the samloader source)"; exit 1; }
 
-CSC_CODE=$(echo "$ZIP_FILE" | sed 's/\.zip$//' | tr '_' '\n' | grep -E '^[A-Z]{3}$' | grep -v -E '^(COM|SAM|FAC)$' | head -1)
-AP_CODE=$(echo "$ZIP_FILE" | sed 's/\.zip$//' | tr '_' '\n' | grep -E '^[A-Z][A-Z0-9]{11,}$' | head -1)
+  # samfirm extracts into samfirm_dl/<MODEL>_<CSC>/ - keep only what we need
+  FW_DIR=$(find samfirm_dl -mindepth 1 -maxdepth 1 -type d | head -1)
+  [ -z "$FW_DIR" ] && { echo "❌ samfirm output folder not found"; exit 1; }
+  rm -f "$FW_DIR"/BL_* "$FW_DIR"/CP_* "$FW_DIR"/CSC_* "$FW_DIR"/HOME_CSC_*
+  mv "$FW_DIR"/* .
+  rm -rf samfirm_dl
+  AP_NAME=$(ls AP_* 2>/dev/null | head -1)
+  [ -z "$AP_NAME" ] && { echo "❌ AP file missing after samfirm download"; exit 1; }
+  AP_CODE=$(echo "$AP_NAME" | cut -d_ -f2)
+  CSC_CODE="$FW_CSC"
+elif [ "$FW_SOURCE" = "samloader" ]; then
+  # ----- samloader: official Samsung servers -----
+  SL=(samloader -m "$FW_MODEL" -r "$FW_CSC" -i "$FW_IMEI")
+
+  echo "  Checking latest firmware for $FW_MODEL / $FW_CSC..."
+  VERSION=""
+  for ATTEMPT in 1 2 3; do
+    VERSION=$("${SL[@]}" checkupdate 2>checkupdate.err | grep -E '^[A-Z0-9]+/[A-Z0-9]+/' | tail -1 | tr -d '[:space:]') || true
+    [ -n "$VERSION" ] && break
+    echo "  ⚠️ checkupdate failed (attempt $ATTEMPT/3)"; tail -3 checkupdate.err 2>/dev/null
+    sleep $((ATTEMPT * 20))
+  done
+  rm -f checkupdate.err
+  [ -z "$VERSION" ] && { echo "❌ Could not get firmware version (check model / CSC / IMEI)"; exit 1; }
+  echo "  Latest version: $VERSION"
+
+  DL_OK=false
+  for ATTEMPT in 1 2 3; do
+    echo "  Download attempt $ATTEMPT/3..."
+    if "${SL[@]}" download -v "$VERSION" -O . ; then
+      DL_OK=true; break
+    fi
+    sleep $((ATTEMPT * 30))
+  done
+  $DL_OK || { echo "❌ samloader download failed"; exit 1; }
+
+  ENC_FILE=$(ls -t ./*.enc4 ./*.enc2 2>/dev/null | head -1)
+  [ -z "$ENC_FILE" ] && { echo "❌ Encrypted firmware file not found"; exit 1; }
+  ENC_VER="${ENC_FILE##*.enc}"
+  echo "  Decrypting $(basename "$ENC_FILE") (enc$ENC_VER)..."
+  "${SL[@]}" decrypt -v "$VERSION" -V "$ENC_VER" -i "$ENC_FILE" -o "${ENC_FILE%.enc*}" \
+    || { echo "❌ Decrypt failed"; exit 1; }
+  rm -f "$ENC_FILE"
+
+  ZIP_FILE=$(ls -t ./*.zip 2>/dev/null | head -1)
+  ZIP_FILE="${ZIP_FILE#./}"
+  # Firmware codes come straight from the version string / user input
+  AP_CODE="${VERSION%%/*}"
+  CSC_CODE="$FW_CSC"
+else
+  # ----- SamFW direct link (with retries; SamFW can answer 429) -----
+  MAX_ATTEMPTS=6
+  UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+  DL_OK=false
+  for ATTEMPT in $(seq 1 $MAX_ATTEMPTS); do
+    echo "  Attempt $ATTEMPT/$MAX_ATTEMPTS..."
+    rm -f ./*.zip
+    if wget --no-check-certificate --content-disposition \
+            --user-agent="$UA" \
+            --tries=3 --waitretry=20 --retry-on-http-error=429,503 \
+            -nv "$URL" 2>&1 | tail -3 && ls ./*.zip >/dev/null 2>&1; then
+      DL_OK=true
+      break
+    fi
+    if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+      WAIT=$((ATTEMPT * 45))
+      echo "  ⚠️ Download failed, retrying in ${WAIT}s..."
+      sleep "$WAIT"
+    fi
+  done
+  $DL_OK || { echo "❌ Download failed after $MAX_ATTEMPTS attempts"; exit 1; }
+
+  ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -1)
+  CSC_CODE=$(echo "$ZIP_FILE" | sed 's/\.zip$//' | tr '_' '\n' | grep -E '^[A-Z]{3}$' | grep -v -E '^(COM|SAM|FAC)$' | head -1)
+  AP_CODE=$(echo "$ZIP_FILE" | sed 's/\.zip$//' | tr '_' '\n' | grep -E '^[A-Z][A-Z0-9]{11,}$' | head -1)
+fi
+
+if ! $SKIP_ZIP; then
+  [ ! -f "$ZIP_FILE" ] && { echo "❌ Download failed"; exit 1; }
+  FILESIZE=$(stat -c%s "$ZIP_FILE")
+  [ "$FILESIZE" -eq 0 ] && { echo "❌ Empty file"; exit 1; }
+  echo "✅ Downloaded: $(numfmt --to=iec $FILESIZE)"
+else
+  echo "✅ Downloaded and extracted by samfirm"
+fi
+
 echo "$CSC_CODE" > csc_code.txt
 echo "$AP_CODE" > ap_code.txt
 echo "Firmware: $AP_CODE | CSC: $CSC_CODE"
 
-mv "$ZIP_FILE" firmware.zip
+$SKIP_ZIP || mv "$ZIP_FILE" firmware.zip
 
 # ---------------------------------------------------------------------------
 # [2/5] ZIP
 # ---------------------------------------------------------------------------
 echo ""; echo "[2/5] Extracting ZIP..."
-unzip -o "firmware.zip" >/dev/null 2>&1
-rm -f "firmware.zip"
+if $SKIP_ZIP; then
+  echo "  (skipped, samfirm already extracted it)"
+else
+  unzip -o "firmware.zip" >/dev/null 2>&1
+  rm -f "firmware.zip"
+fi
 echo "✅ Done"
 
 # ---------------------------------------------------------------------------
