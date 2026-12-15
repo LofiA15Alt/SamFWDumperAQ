@@ -141,10 +141,10 @@ if [[ "$FW_SOURCE" == samloader-bin* ]]; then
   if [ -z "$VERSION" ]; then
     echo "  Checking latest firmware for $FW_MODEL / $FW_CSC..."
     for ATTEMPT in 1 2 3; do
-      if VERSION=$("$SLBIN" check-update --model "$FW_MODEL" --region "$FW_CSC" 2>checkupdate.err) && [ -n "$VERSION" ]; then
-        break
-      fi
-      VERSION=""
+      RAW=$("$SLBIN" check-update --model "$FW_MODEL" --region "$FW_CSC" 2>checkupdate.err) || RAW=""
+      # accept either a bare AP/CSC/CP/BUILD line or labeled/multi-line output
+      VERSION=$(printf '%s\n' "$RAW" | grep -oE '[A-Z0-9]+/[A-Z0-9]+/[A-Z0-9]*(/[A-Z0-9]*)?' | head -1)
+      [ -n "$VERSION" ] && break
       echo "  ⚠️ check-update failed (attempt $ATTEMPT/3)"; tail -3 checkupdate.err 2>/dev/null
       sleep $((ATTEMPT * 20))
     done
@@ -155,16 +155,26 @@ if [[ "$FW_SOURCE" == samloader-bin* ]]; then
   echo "  Version: $VERSION"
 
   VERSION_FILE="${VERSION//\//_}"
+
+  # Flag names differ between samloader-rs versions - pick what this build supports
+  DL_HELP=$("$SLBIN" download --help 2>&1 || true)
+  OUT_FLAG="--out-file"
+  if ! printf '%s' "$DL_HELP" | grep -q -- '--out-file'; then
+    printf '%s' "$DL_HELP" | grep -q -- '--output' && OUT_FLAG="--output"
+  fi
+  VER_FLAG="--version"
+  printf '%s' "$DL_HELP" | grep -q -- '--fw-version' && VER_FLAG="--fw-version"
+  echo "  Using flags: $VER_FLAG / $OUT_FLAG"
   DL_OK=false
   for ATTEMPT in 1 2 3; do
     echo "  Download attempt $ATTEMPT/3..."
-    if "$SLBIN" download --model "$FW_MODEL" --region "$FW_CSC" --version "$VERSION" --out-file "${VERSION_FILE}.zip"; then
+    if "$SLBIN" download --model "$FW_MODEL" --region "$FW_CSC" "$VER_FLAG" "$VERSION" "$OUT_FLAG" "${VERSION_FILE}.zip"; then
       DL_OK=true; break
     fi
     rm -f "${VERSION_FILE}.zip"
     sleep $((ATTEMPT * 30))
   done
-  $DL_OK || { echo "❌ samloader download failed. Check MODEL/CSC/version."; exit 1; }
+  $DL_OK || { echo "❌ samloader download failed. Check MODEL/CSC/version."; echo "$DL_HELP" | head -30; exit 1; }
 
   find . -maxdepth 1 -type f -name "*.zip.enc*" -delete
   ZIP_FILE="${VERSION_FILE}.zip"
