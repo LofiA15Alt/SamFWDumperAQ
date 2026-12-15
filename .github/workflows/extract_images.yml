@@ -14,9 +14,27 @@ name: 1. Images Extractor
 on:
   workflow_dispatch:
     inputs:
-      url:
-        description: 'SamFW Direct Download Link'
+      firmware_source:
+        description: 'Firmware source'
         required: true
+        default: 'samfw link'
+        type: choice
+        options:
+        - 'samfw link'
+        - 'samloader'
+        - 'samfirm.js (model + csc only)'
+      url:
+        description: 'SamFW Direct Download Link (samfw link only)'
+        required: false
+      model:
+        description: 'Device model, e.g. SM-S918B (samloader / samfirm.js)'
+        required: false
+      csc:
+        description: 'CSC / region code, e.g. INS, EUX, XAA (samloader / samfirm.js)'
+        required: false
+      imei:
+        description: 'IMEI (first 8+ digits) or serial (samloader only; falls back to SAMLOADER_IMEI secret)'
+        required: false
       compression:
         description: 'Compression level'
         required: true
@@ -122,6 +140,27 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Validate inputs
+        env:
+          SOURCE: ${{ github.event.inputs.firmware_source }}
+          FW_URL: ${{ github.event.inputs.url }}
+          FW_MODEL: ${{ github.event.inputs.model }}
+          FW_CSC: ${{ github.event.inputs.csc }}
+          FW_IMEI: ${{ github.event.inputs.imei || secrets.SAMLOADER_IMEI }}
+        run: |
+          if [ "$SOURCE" != "samfw link" ]; then
+            [ -z "$FW_MODEL" ] && { echo "❌ Model is required (e.g. SM-S918B)"; exit 1; }
+            [ -z "$FW_CSC" ]   && { echo "❌ CSC is required (e.g. INS)"; exit 1; }
+            if [ "$SOURCE" = "samloader" ] && [ -z "$FW_IMEI" ]; then
+              echo "❌ IMEI/serial is required for samloader (input or SAMLOADER_IMEI secret)"; exit 1
+            fi
+            [ -n "$FW_IMEI" ] && echo "::add-mask::$FW_IMEI"
+            [[ "$FW_MODEL" =~ ^[A-Za-z0-9-]+$ ]] || { echo "❌ Invalid model"; exit 1; }
+            [[ "$FW_CSC" =~ ^[A-Za-z0-9]{3,4}$ ]] || { echo "❌ Invalid CSC"; exit 1; }
+          else
+            [ -z "$FW_URL" ] && { echo "❌ SamFW link is required for the 'samfw link' source"; exit 1; }
+          fi
+
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -132,7 +171,21 @@ jobs:
             unzip \
             curl \
             binutils \
+            python3-pip \
             android-sdk-libsparse-utils
+
+      - name: Install samloader
+        if: ${{ github.event.inputs.firmware_source == 'samloader' }}
+        run: |
+          sudo pip3 install --break-system-packages git+https://github.com/martinetd/samloader.git
+          samloader --help | head -5
+
+      - name: Install samfirm.js
+        if: ${{ startsWith(github.event.inputs.firmware_source, 'samfirm') }}
+        run: |
+          node --version
+          sudo npm i -g samfirm
+          samfirm --help || true
 
       # lpunpack is NOT part of android-sdk-libsparse-utils.
       # Place a prebuilt binary at tools/android-tools/lpunpack
@@ -145,7 +198,11 @@ jobs:
 
       - name: Run Images Extraction
         env:
+          FW_SOURCE: ${{ github.event.inputs.firmware_source }}
           FW_URL: ${{ github.event.inputs.url }}
+          FW_MODEL: ${{ github.event.inputs.model }}
+          FW_CSC: ${{ github.event.inputs.csc }}
+          FW_IMEI: ${{ github.event.inputs.imei || secrets.SAMLOADER_IMEI }}
           COMPRESSION: ${{ github.event.inputs.compression }}
           UNPACK_SUPER: ${{ github.event.inputs.unpack_super }}
         run: |
