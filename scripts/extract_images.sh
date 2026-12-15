@@ -18,9 +18,12 @@ echo "════════════════════════�
 URL="$1"
 COMPRESSION_LEVEL="${2:-6}"
 SELECTED_PARTITIONS="$3"
+UNPACK_SUPER="${UNPACK_SUPER:-false}"   # set by the workflow
 
 [ -z "$URL" ] && { echo "❌ No URL"; exit 1; }
-[ -z "$SELECTED_PARTITIONS" ] && { echo "❌ No partitions selected"; exit 1; }
+if [ -z "$SELECTED_PARTITIONS" ] && [ "$UNPACK_SUPER" != "true" ]; then
+  echo "❌ No partitions selected"; exit 1
+fi
 
 case "$COMPRESSION_LEVEL" in
   0) XZ_FLAGS="-0" ;;
@@ -31,23 +34,95 @@ case "$COMPRESSION_LEVEL" in
 esac
 
 echo "Compression level: $COMPRESSION_LEVEL"
-echo "Partitions to extract: $SELECTED_PARTITIONS"
+echo "Partitions to extract: ${SELECTED_PARTITIONS:-<none>}"
+echo "Unpack super: $UNPACK_SUPER"
 
 chmod +x tools/android-tools/* tools/erofs-utils/* 2>/dev/null || true
 
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 SUPER_PARTS="system system_ext product vendor vendor_dlkm system_dlkm odm odm_dlkm"
-NEED_SUPER=false
-for PART in $SELECTED_PARTITIONS; do
-  for SP in $SUPER_PARTS; do
-    if [ "$PART" = "$SP" ]; then
-      NEED_SUPER=true
-      break 2
-    fi
-  done
-done
 
+is_super_part() {
+  local P="$1" SP
+  for SP in $SUPER_PARTS; do [ "$P" = "$SP" ] && return 0; done
+  return 1
+}
+
+is_processed() {
+  local P="$1"
+  [ -f "processed/${P}.img.xz" ] || [ -f "processed/${P}_a.img.xz" ] || \
+  [ -f "processed/${P}_b.img.xz" ] || [ -f "processed/${P}.img" ] || \
+  [ -f "processed/${P}_a.img" ] || [ -f "processed/${P}_b.img" ]
+}
+
+# compress_to_processed <src file> <name inside processed/ without .xz>
+compress_to_processed() {
+  local SRC="$1" NAME="$2"
+  if xz $XZ_FLAGS -T0 "$SRC"; then
+    mv "${SRC}.xz" "processed/${NAME}.xz"
+  else
+    echo "    ⚠️ xz failed, storing uncompressed"
+    mv "$SRC" "processed/${NAME}"
+  fi
+}
+
+# Sparse magic is 0xED26FF3A (bytes 3a ff 26 ed on disk)
+is_sparse() {
+  [ "$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')" = "3aff26ed" ]
+}
+
+# ---------------------------------------------------------------------------
+# Sort the selection
+# ---------------------------------------------------------------------------
+WANT_SUPER_RAW=false
+LOGICAL_SELECTED=""
+for PART in $SELECTED_PARTITIONS; do
+  if [ "$PART" = "super" ]; then
+    WANT_SUPER_RAW=true
+  elif is_super_part "$PART"; then
+    LOGICAL_SELECTED="$LOGICAL_SELECTED $PART"
+  fi
+done
+LOGICAL_SELECTED="${LOGICAL_SELECTED# }"
+
+# "Unpack super" with no logical partition ticked = unpack all of them
+if [ "$UNPACK_SUPER" = "true" ] && [ -z "$LOGICAL_SELECTED" ]; then
+  LOGICAL_SELECTED="$SUPER_PARTS"
+fi
+
+# Do we need super.img out of the AP tar at all?
+NEED_SUPER_TAR=false
+if $WANT_SUPER_RAW || [ -n "$LOGICAL_SELECTED" ]; then
+  NEED_SUPER_TAR=true
+fi
+
+# ---------------------------------------------------------------------------
+# [1/5] Download (with retries, since SamFW can answer 429 Too Many Requests)
+# ---------------------------------------------------------------------------
 echo ""; echo "[1/5] Downloading..."
-wget --no-check-certificate --content-disposition "$URL" 2>&1 | tail -3
+MAX_ATTEMPTS=6
+UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+DL_OK=false
+for ATTEMPT in $(seq 1 $MAX_ATTEMPTS); do
+  echo "  Attempt $ATTEMPT/$MAX_ATTEMPTS..."
+  rm -f ./*.zip
+  if wget --no-check-certificate --content-disposition \
+          --user-agent="$UA" \
+          --tries=3 --waitretry=20 --retry-on-http-error=429,503 \
+          -nv "$URL" 2>&1 | tail -3 && ls ./*.zip >/dev/null 2>&1; then
+    DL_OK=true
+    break
+  fi
+  if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+    WAIT=$((ATTEMPT * 45))
+    echo "  ⚠️ Download failed, retrying in ${WAIT}s..."
+    sleep "$WAIT"
+  fi
+done
+$DL_OK || { echo "❌ Download failed after $MAX_ATTEMPTS attempts"; exit 1; }
+
 ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -1)
 [ ! -f "$ZIP_FILE" ] && { echo "❌ Download failed"; exit 1; }
 FILESIZE=$(stat -c%s "$ZIP_FILE")
@@ -62,108 +137,142 @@ echo "Firmware: $AP_CODE | CSC: $CSC_CODE"
 
 mv "$ZIP_FILE" firmware.zip
 
+# ---------------------------------------------------------------------------
+# [2/5] ZIP
+# ---------------------------------------------------------------------------
 echo ""; echo "[2/5] Extracting ZIP..."
 unzip -o "firmware.zip" >/dev/null 2>&1
 rm -f "firmware.zip"
 echo "✅ Done"
 
+# ---------------------------------------------------------------------------
+# [3/5] AP tar
+# ---------------------------------------------------------------------------
 echo ""; echo "[3/5] Extracting AP..."
 AP_FILE=$(find . -name "AP_*.tar.md5" -o -name "AP_*.tar" | head -n 1)
 [ -z "$AP_FILE" ] && { echo "❌ AP file not found"; exit 1; }
 echo "  Extracting: $(basename "$AP_FILE")"
 
 EXTRACT_ARGS=()
-for PART in $SELECTED_PARTITIONS; do
+for PART in $SELECTED_PARTITIONS $LOGICAL_SELECTED; do
+  [ "$PART" = "super" ] && continue
   EXTRACT_ARGS+=("*${PART}.img*" "*${PART}_a.img*" "*${PART}_b.img*")
 done
-$NEED_SUPER && EXTRACT_ARGS+=("*super.img*")
+$NEED_SUPER_TAR && EXTRACT_ARGS+=("*super.img*")
 
-tar --no-anchored --wildcards -xf "$AP_FILE" "${EXTRACT_ARGS[@]}" 2>/dev/null || tar -xf "$AP_FILE" >/dev/null 2>&1
+# tar exits non-zero if any pattern (e.g. *_b.img*) has no match, even though the
+# matching files are extracted. Don't fall back to extracting the whole archive:
+# with super.img inside that would fill the runner's disk.
+tar --no-anchored --wildcards -xf "$AP_FILE" "${EXTRACT_ARGS[@]}" 2>/dev/null || \
+  echo "  (some patterns had no match, that is normal)"
 rm -f "$AP_FILE"
 echo "✅ Done"
 
+# ---------------------------------------------------------------------------
+# [4/5] Partitions
+# ---------------------------------------------------------------------------
 echo ""; echo "[4/5] Extracting partitions..."
 mkdir -p processed
 
 echo "  Processing individual partitions..."
 for PART in $SELECTED_PARTITIONS; do
-  [ -f "processed/${PART}.img.xz" ] && continue
-  [ -f "processed/${PART}_a.img.xz" ] && continue
-  [ -f "processed/${PART}_b.img.xz" ] && continue
+  [ "$PART" = "super" ] && continue
+  is_processed "$PART" && continue
 
   FILE=$(find . -maxdepth 1 \( -name "${PART}.img.lz4" -o -name "${PART}.img" -o -name "${PART}_a.img.lz4" -o -name "${PART}_a.img" -o -name "${PART}_b.img.lz4" -o -name "${PART}_b.img" \) | head -n 1)
   if [ -n "$FILE" ] && [ -f "$FILE" ]; then
     echo "    ✓ Found: $(basename "$FILE")"
-    
+
     if [[ "$FILE" == *.lz4 ]]; then
-      lz4 -d "$FILE" "${FILE%.lz4}" 2>/dev/null || true
+      lz4 -d -f --rm "$FILE" "${FILE%.lz4}" 2>/dev/null || true
       FILE="${FILE%.lz4}"
     fi
-    
-    BASENAME=$(basename "$FILE")
-    if xz $XZ_FLAGS -T0 "$FILE" 2>/dev/null; then
-      mv "${FILE}.xz" "processed/${BASENAME}.xz"
-    else
-      cp "$FILE" "processed/${BASENAME}"
+
+    # Some standalone images are sparse as well
+    if is_sparse "$FILE" && command -v simg2img &>/dev/null; then
+      simg2img "$FILE" "${FILE}.raw" && mv "${FILE}.raw" "$FILE"
     fi
+
+    compress_to_processed "$FILE" "$(basename "$FILE")"
   fi
 done
 
+# Logical partitions that were not found as standalone files must come from super
+PENDING=""
+for PART in $LOGICAL_SELECTED; do
+  is_processed "$PART" || PENDING="$PENDING $PART"
+done
+PENDING="${PENDING# }"
+
 SUPER_FILE=$(find . -maxdepth 1 -name "super.img*" | head -n 1)
-if $NEED_SUPER && [ -n "$SUPER_FILE" ] && [ -f "$SUPER_FILE" ]; then
-  echo ""; echo "  Extracting super.img..."
-  
+
+if { $WANT_SUPER_RAW || [ -n "$PENDING" ]; } && [ -n "$SUPER_FILE" ] && [ -f "$SUPER_FILE" ]; then
+  echo ""; echo "  Processing super.img..."
+
   if [[ "$SUPER_FILE" == *.lz4 ]]; then
     echo "    Decompressing LZ4..."
-    lz4 -d "$SUPER_FILE" "super.img" 2>/dev/null || { echo "    ❌ LZ4 failed"; exit 1; }
+    lz4 -d -f --rm "$SUPER_FILE" "super.img" || { echo "    ❌ LZ4 failed"; exit 1; }
     SUPER_FILE="super.img"
   fi
-  
-  if file "$SUPER_FILE" 2>/dev/null | grep -q "sparse"; then
-    echo "    Converting sparse image..."
+
+  if is_sparse "$SUPER_FILE"; then
+    echo "    Converting sparse image to raw..."
     if command -v simg2img &>/dev/null; then
-      simg2img "$SUPER_FILE" "super.raw.img" 2>/dev/null
-    elif [ -f "tools/android-tools/simg2img" ]; then
-      tools/android-tools/simg2img "$SUPER_FILE" "super.raw.img" 2>/dev/null
+      SIMG2IMG="simg2img"
+    elif [ -x "tools/android-tools/simg2img" ]; then
+      SIMG2IMG="tools/android-tools/simg2img"
     else
-      echo "    ⚠️ simg2img not found"
+      echo "    ❌ simg2img not found"; exit 1
+    fi
+    $SIMG2IMG "$SUPER_FILE" "super.raw.img" || { echo "    ❌ simg2img failed"; exit 1; }
+    rm -f "$SUPER_FILE"          # free disk space right away
+    mv "super.raw.img" "super.img"
+    SUPER_FILE="super.img"
+  fi
+  df -h . | tail -1
+
+  # --- unpack logical partitions ---
+  if [ -n "$PENDING" ]; then
+    echo "    Unpacking dynamic partitions with lpunpack..."
+    mkdir -p super_dump
+    if [ -x "tools/android-tools/lpunpack" ]; then
+      tools/android-tools/lpunpack "$SUPER_FILE" super_dump || { echo "      ❌ lpunpack failed"; exit 1; }
+    else
+      echo "      ❌ tools/android-tools/lpunpack not found"
       exit 1
     fi
-    [ -f "super.raw.img" ] && SUPER_FILE="super.raw.img"
-  fi
-  
-  echo "    Extracting dynamic partitions..."
-  mkdir -p super_dump
-  
-  if [ -f "tools/android-tools/lpunpack" ]; then
-    tools/android-tools/lpunpack "$SUPER_FILE" super_dump 2>/dev/null || { echo "      ❌ lpunpack failed"; exit 1; }
-  else
-    echo "      ❌ lpunpack not found"
-    exit 1
-  fi
-  
-  echo "    Compressing ONLY selected partitions..."
-  for PART in $SELECTED_PARTITIONS; do
-    for SUFFIX in "_a" "" "_b"; do
-      IMG_FILE="super_dump/${PART}${SUFFIX}.img"
-      if [ -f "$IMG_FILE" ]; then
-        BASENAME="${PART}${SUFFIX}.img"
-        echo "      ✓ $BASENAME"
-        if xz $XZ_FLAGS -T0 "$IMG_FILE" 2>/dev/null; then
-          mv "${IMG_FILE}.xz" "processed/${BASENAME}.xz"
-        else
-          cp "$IMG_FILE" "processed/${BASENAME}"
+
+    echo "    Compressing ONLY selected partitions..."
+    for PART in $PENDING; do
+      FOUND=false
+      for SUFFIX in "_a" "" "_b"; do
+        IMG_FILE="super_dump/${PART}${SUFFIX}.img"
+        if [ -f "$IMG_FILE" ]; then
+          echo "      ✓ ${PART}${SUFFIX}.img"
+          compress_to_processed "$IMG_FILE" "${PART}${SUFFIX}.img"
+          FOUND=true
+          break
         fi
-        break
-      fi
+      done
+      $FOUND || echo "      - $PART not present in this super.img"
     done
-  done
-  
-  rm -rf super_dump super.img super.raw.img
-elif $NEED_SUPER; then
-  echo "  ⚠️ super.img not found"
+    rm -rf super_dump
+  fi
+
+  # --- raw super.img itself ---
+  if $WANT_SUPER_RAW; then
+    echo "    Compressing raw super.img (this can take a long time at high levels)..."
+    compress_to_processed "$SUPER_FILE" "super.img"
+  else
+    rm -f "$SUPER_FILE"
+  fi
+elif $WANT_SUPER_RAW || [ -n "$PENDING" ]; then
+  echo "  ⚠️ super.img not found in AP"
 fi
 
+# ---------------------------------------------------------------------------
+# [5/5] Results
+# ---------------------------------------------------------------------------
 echo ""; echo "[5/5] Results:"; cd processed
 FILE_COUNT=$(ls -1 | wc -l)
 [ "$FILE_COUNT" -eq 0 ] && { echo "❌ Nothing extracted!"; exit 1; }
