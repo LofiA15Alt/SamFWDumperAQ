@@ -33,7 +33,7 @@ case "$FW_SOURCE" in
     [ -z "$FW_IMEI" ]  && { echo "❌ No IMEI/serial"; exit 1; }
     echo "::add-mask::$FW_IMEI"
     ;;
-  samfirm*)
+  samfirm*|samloader-bin*)
     [ -z "$FW_MODEL" ] && { echo "❌ No model"; exit 1; }
     [ -z "$FW_CSC" ]   && { echo "❌ No CSC"; exit 1; }
     ;;
@@ -127,7 +127,50 @@ fi
 echo ""; echo "[1/5] Downloading..."
 
 SKIP_ZIP=false
-if [[ "$FW_SOURCE" == samfirm* ]]; then
+FW_VERSION="${FW_VERSION:-}"
+if [[ "$FW_SOURCE" == samloader-bin* ]]; then
+  # ----- bundled samloader binary: needs only model + CSC (no IMEI) -----
+  # Same calls the working porting repo uses:
+  #   samloader check-update --model M --region R           -> prints AP/CSC/CP/BUILD
+  #   samloader download --model M --region R --version V --out-file F.zip
+  SLBIN="tools/samloader/samloader"
+  [ -x "$SLBIN" ] || chmod +x "$SLBIN" 2>/dev/null || true
+  [ -x "$SLBIN" ] || { echo "❌ $SLBIN missing or not executable"; exit 1; }
+
+  VERSION="$FW_VERSION"
+  if [ -z "$VERSION" ]; then
+    echo "  Checking latest firmware for $FW_MODEL / $FW_CSC..."
+    for ATTEMPT in 1 2 3; do
+      if VERSION=$("$SLBIN" check-update --model "$FW_MODEL" --region "$FW_CSC" 2>checkupdate.err) && [ -n "$VERSION" ]; then
+        break
+      fi
+      VERSION=""
+      echo "  ⚠️ check-update failed (attempt $ATTEMPT/3)"; tail -3 checkupdate.err 2>/dev/null
+      sleep $((ATTEMPT * 20))
+    done
+    rm -f checkupdate.err
+  fi
+  VERSION=$(printf '%s' "$VERSION" | tail -n1 | tr -d '[:space:]')
+  [ -z "$VERSION" ] && { echo "❌ MODEL/CSC not valid or no update found"; exit 1; }
+  echo "  Version: $VERSION"
+
+  VERSION_FILE="${VERSION//\//_}"
+  DL_OK=false
+  for ATTEMPT in 1 2 3; do
+    echo "  Download attempt $ATTEMPT/3..."
+    if "$SLBIN" download --model "$FW_MODEL" --region "$FW_CSC" --version "$VERSION" --out-file "${VERSION_FILE}.zip"; then
+      DL_OK=true; break
+    fi
+    rm -f "${VERSION_FILE}.zip"
+    sleep $((ATTEMPT * 30))
+  done
+  $DL_OK || { echo "❌ samloader download failed. Check MODEL/CSC/version."; exit 1; }
+
+  find . -maxdepth 1 -type f -name "*.zip.enc*" -delete
+  ZIP_FILE="${VERSION_FILE}.zip"
+  AP_CODE="${VERSION%%/*}"
+  CSC_CODE="$FW_CSC"
+elif [[ "$FW_SOURCE" == samfirm* ]]; then
   # ----- samfirm.js: needs only model + CSC; downloads, decrypts and extracts -----
   SKIP_ZIP=true
   mkdir -p samfirm_dl
