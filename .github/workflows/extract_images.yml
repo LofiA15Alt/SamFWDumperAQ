@@ -35,6 +35,14 @@ on:
         options:
         - 'gofile'
         - 'github releases'
+      extract_super:
+        description: 'super.img (raw, converted from sparse)'
+        type: boolean
+        default: false
+      unpack_super:
+        description: 'Unpack super.img into logical partitions (selected ones, or all if none selected)'
+        type: boolean
+        default: false
       extract_system:
         description: 'system.img'
         type: boolean
@@ -102,6 +110,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      # super.img is large (8-12 GB raw) and the script keeps several
+      # intermediate copies, so free as much runner disk as possible first.
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h /
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -117,12 +134,23 @@ jobs:
             binutils \
             android-sdk-libsparse-utils
 
+      # lpunpack is NOT part of android-sdk-libsparse-utils.
+      # Place a prebuilt binary at tools/android-tools/lpunpack
       - name: Make tools executable
-        run: chmod +x tools/android-tools/* tools/erofs-utils/* upload_gofile.sh scripts/extract_images.sh
+        run: |
+          chmod +x tools/android-tools/* tools/erofs-utils/* upload_gofile.sh scripts/extract_images.sh
+          if [ ! -x tools/android-tools/lpunpack ]; then
+            echo "⚠️ tools/android-tools/lpunpack not found - super unpacking will not work"
+          fi
 
       - name: Run Images Extraction
+        env:
+          FW_URL: ${{ github.event.inputs.url }}
+          COMPRESSION: ${{ github.event.inputs.compression }}
+          UNPACK_SUPER: ${{ github.event.inputs.unpack_super }}
         run: |
           PARTITIONS=""
+          ${{ github.event.inputs.extract_super }} && PARTITIONS="$PARTITIONS super"
           ${{ github.event.inputs.extract_system }} && PARTITIONS="$PARTITIONS system"
           ${{ github.event.inputs.extract_system_ext }} && PARTITIONS="$PARTITIONS system_ext"
           ${{ github.event.inputs.extract_product }} && PARTITIONS="$PARTITIONS product"
@@ -138,17 +166,19 @@ jobs:
           ${{ github.event.inputs.extract_vbmeta_system }} && PARTITIONS="$PARTITIONS vbmeta_system"
           ${{ github.event.inputs.extract_dtbo }} && PARTITIONS="$PARTITIONS dtbo"
           ${{ github.event.inputs.extract_recovery }} && PARTITIONS="$PARTITIONS recovery"
-          
+
           PARTITIONS="${PARTITIONS# }"
-          
-          if [ -z "$PARTITIONS" ]; then
+
+          # Unpacking super on its own (no partition ticked) is valid:
+          # the script then unpacks every logical partition.
+          if [ -z "$PARTITIONS" ] && [ "$UNPACK_SUPER" != "true" ]; then
             echo "❌ No partitions selected! Please check at least one box."
             exit 1
           fi
-          
+
           bash scripts/extract_images.sh \
-            "${{ github.event.inputs.url }}" \
-            "${{ github.event.inputs.compression }}" \
+            "$FW_URL" \
+            "$COMPRESSION" \
             "$PARTITIONS"
 
       - name: Get Firmware Info
@@ -195,6 +225,8 @@ jobs:
             else
               echo "${BASENAME}: ❌ GoFile upload failed" >> "$NOTES_FILE"
             fi
+            # free space as we go (important for big super/system images)
+            rm -f "$FILE"
           done
 
           gh release create "${{ steps.fwinfo.outputs.release_tag }}" \
@@ -224,6 +256,7 @@ jobs:
             BASENAME=$(basename "$FILE")
             PART_NAME=$(echo "$BASENAME" | sed 's/\.img.*//')
 
+            # Files over 2 GB (super is almost always one) go to GoFile
             if [ "$FILESIZE" -gt "$SIZE_LIMIT" ]; then
               if bash upload_gofile.sh "$FILE"; then
                 GOFILE_URL=$(cat download_url.txt)
@@ -231,6 +264,7 @@ jobs:
               else
                 echo "${PART_NAME}: ❌ GoFile upload failed" >> "$NOTES_FILE"
               fi
+              rm -f "$FILE"
             else
               ASSETS+=("$FILE")
             fi
@@ -242,4 +276,3 @@ jobs:
             "${ASSETS[@]}"
 
           rm -f "$NOTES_FILE"
-          
