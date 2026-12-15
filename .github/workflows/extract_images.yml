@@ -23,7 +23,7 @@ on:
         - 'samfw link'
         - 'samloader'
         - 'samfirm.js (model + csc only)'
-        - 'samloader-bin (no IMEI, bundled binary)'
+        - 'samloader-bin (samloader-rs, no IMEI)'
       url:
         description: 'SamFW Direct Download Link (samfw link only)'
         required: false
@@ -191,13 +191,16 @@ jobs:
           sudo npm i -g samfirm
           samfirm --help || true
 
-      # Downloads the no-IMEI samloader binary. A copy committed at
-      # tools/samloader/samloader takes priority; otherwise it is fetched from
-      # the repo variable SAMLOADER_BIN_URL (raw binary, .zip or .tar.gz).
+      # No-IMEI samloader = https://github.com/topjohnwu/samloader-rs (Apache-2.0 / MIT).
+      # Priority: 1) tools/samloader/samloader committed in this repo
+      #           2) repo variable SAMLOADER_BIN_URL (custom binary / archive)
+      #           3) latest samloader-rs release (or the tag in variable SAMLOADER_RS_TAG)
       - name: Fetch samloader binary
         if: ${{ startsWith(github.event.inputs.firmware_source, 'samloader-bin') }}
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BIN_URL: ${{ vars.SAMLOADER_BIN_URL }}
+          BIN_TAG: ${{ vars.SAMLOADER_RS_TAG }}
           BIN_SHA256: ${{ vars.SAMLOADER_BIN_SHA256 }}
           BIN_TOKEN: ${{ secrets.SAMLOADER_BIN_TOKEN }}
         run: |
@@ -205,17 +208,36 @@ jobs:
           if [ -f tools/samloader/samloader ]; then
             echo "✅ Using samloader binary committed in this repo"
           else
+            AUTH=()
             if [ -z "$BIN_URL" ]; then
-              echo "❌ No samloader binary available."
-              echo "   Set the repository variable SAMLOADER_BIN_URL (Settings > Secrets and variables > Actions > Variables)"
-              echo "   or commit the binary to tools/samloader/samloader"
-              exit 1
+              REPO="topjohnwu/samloader-rs"
+              if [ -n "$BIN_TAG" ]; then
+                API="https://api.github.com/repos/$REPO/releases/tags/$BIN_TAG"
+              else
+                API="https://api.github.com/repos/$REPO/releases/latest"
+              fi
+              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$API" -o /tmp/release.json || { echo "❌ Could not query $API"; exit 1; }
+
+              echo "Release: $(jq -r .tag_name /tmp/release.json)"
+              echo "Assets:"; jq -r '.assets[].name' /tmp/release.json | sed 's/^/  - /'
+
+              BIN_URL=$(jq -r '[.assets[]
+                | select(.name | test("linux"; "i"))
+                | select(.name | test("x86_64|amd64|x64"; "i"))
+                | select(.name | test("\\.(sha256|sha512|sig|asc|md5|txt|sbom)$"; "i") | not)]
+                | .[0].browser_download_url // empty' /tmp/release.json)
+
+              [ -z "$BIN_URL" ] && {
+                echo "❌ No linux x86_64 asset found in that release."
+                echo "   Set the repo variable SAMLOADER_BIN_URL to a direct download link."
+                exit 1
+              }
+            elif [ -n "$BIN_TOKEN" ]; then
+              AUTH=(-H "Authorization: Bearer $BIN_TOKEN")
             fi
 
-            AUTH=()
-            [ -n "$BIN_TOKEN" ] && AUTH=(-H "Authorization: Bearer $BIN_TOKEN")
-
-            echo "Downloading samloader binary..."
+            echo "Downloading: $BIN_URL"
             curl -fL --retry 3 --retry-delay 5 "${AUTH[@]}" -o /tmp/samloader.dl "$BIN_URL" \
               || { echo "❌ Could not download $BIN_URL"; exit 1; }
 
@@ -224,24 +246,27 @@ jobs:
                 || { echo "❌ SHA256 mismatch - refusing to run this binary"; exit 1; }
             fi
 
+            mkdir -p /tmp/slx
             case "$BIN_URL" in
-              *.zip)
-                mkdir -p /tmp/slx && unzip -o /tmp/samloader.dl -d /tmp/slx >/dev/null
-                cp "$(find /tmp/slx -type f -name samloader | head -1)" tools/samloader/samloader ;;
-              *.tar.gz|*.tgz)
-                mkdir -p /tmp/slx && tar -xzf /tmp/samloader.dl -C /tmp/slx
-                cp "$(find /tmp/slx -type f -name samloader | head -1)" tools/samloader/samloader ;;
-              *)
-                mv /tmp/samloader.dl tools/samloader/samloader ;;
+              *.zip)           unzip -o /tmp/samloader.dl -d /tmp/slx >/dev/null ;;
+              *.tar.gz|*.tgz)  tar -xzf /tmp/samloader.dl -C /tmp/slx ;;
+              *.tar.xz)        tar -xJf /tmp/samloader.dl -C /tmp/slx ;;
+              *.tar.zst)       tar --zstd -xf /tmp/samloader.dl -C /tmp/slx ;;
+              *)               cp /tmp/samloader.dl /tmp/slx/samloader ;;
             esac
+            FOUND=$(find /tmp/slx -type f \( -name samloader -o -name samloader-rs \) | head -1)
+            [ -z "$FOUND" ] && { echo "❌ No samloader executable inside the download"; ls -R /tmp/slx; exit 1; }
+            cp "$FOUND" tools/samloader/samloader
           fi
 
-          [ -f tools/samloader/samloader ] || { echo "❌ samloader binary missing after download"; exit 1; }
           chmod +x tools/samloader/samloader
           echo "samloader binary:"
           ls -l tools/samloader/samloader
           sha256sum tools/samloader/samloader
           file tools/samloader/samloader || true
+          tools/samloader/samloader --version || true
+          echo "--- check-update --help ---"; tools/samloader/samloader check-update --help || true
+          echo "--- download --help ---";     tools/samloader/samloader download --help || true
 
       # lpunpack is NOT part of android-sdk-libsparse-utils.
       # Place a prebuilt binary at tools/android-tools/lpunpack
